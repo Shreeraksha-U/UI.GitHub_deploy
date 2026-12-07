@@ -1,4 +1,6 @@
-
+/*  State 
+   Tasks are stored as a list of objects:
+   { id, text, done, due: "YYYY-MM-DD" or "", priority: "low" | "medium" | "high" } */
 const TASKS_KEY = "tasks";
 const OLD_TASKS_KEY = "data";   /* the old version saved the list as HTML under this key */
 const THEME_KEY = "theme";
@@ -8,6 +10,11 @@ let tasks = [];
 let filter = "all";      /* all | active | completed */
 let searchText = "";
 let editingId = null;    /* id of the task currently being edited */
+
+/* Undo: each delete is kept as a batch of { task, index } so it can go back where it was */
+const UNDO_SECONDS = 8;
+let pendingUndo = [];
+let undoTimer = null;
 
 const inputBox = document.getElementById("input-box");
 const dueInput = document.getElementById("due-date");
@@ -22,9 +29,15 @@ const progressBar = document.querySelector(".progress");
 const progressFill = document.getElementById("progress-fill");
 const progressLabel = document.getElementById("progress-label");
 const themeToggle = document.getElementById("theme-toggle");
+const reorderHint = document.getElementById("reorder-hint");
+const liveRegion = document.getElementById("live-region");
 const filterButtons = document.querySelectorAll(".filter-btn");
+const toast = document.getElementById("toast");
+const toastMessage = document.getElementById("toast-message");
+const toastUndo = document.getElementById("toast-undo");
+const toastClose = document.getElementById("toast-close");
 
-/* Saving and loading */
+/*  Saving and loading  */
 function newId(){
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 }
@@ -112,11 +125,29 @@ function isDuplicate(text, skipId){
     });
 }
 
+function matchesFilter(t){
+    return filter === "all" || (filter === "active" && !t.done) || (filter === "completed" && t.done);
+}
+
+function matchesSearch(t){
+    return t.text.toLowerCase().includes(searchText);
+}
+
 function visibleTasks(){
     return tasks.filter(function(t){
-        const passesFilter = filter === "all" || (filter === "active" && !t.done) || (filter === "completed" && t.done);
-        return passesFilter && t.text.toLowerCase().includes(searchText);
+        return matchesFilter(t) && matchesSearch(t);
     });
+}
+
+/* If the current filter or search would hide these tasks, reset it so they show up */
+function revealTasks(list){
+    if(list.some(function(t){ return !matchesFilter(t); })){
+        setFilter("all");
+    }
+    if(list.some(function(t){ return !matchesSearch(t); })){
+        searchText = "";
+        searchInput.value = "";
+    }
 }
 
 function makeEl(tag, className, text){
@@ -126,7 +157,7 @@ function makeEl(tag, className, text){
     return el;
 }
 
-/*  additional feature  */
+/*  Drawing the page  */
 function buildPrioritySelect(value){
     const select = makeEl("select", "edit-priority");
     select.setAttribute("aria-label", "Priority");
@@ -211,6 +242,7 @@ function buildItem(task, today){
     }
 
     li.tabIndex = 0;
+    li.draggable = true;
     const body = makeEl("div", "task-body");
     body.appendChild(makeEl("div", "task-text", task.text));
 
@@ -233,7 +265,11 @@ function buildItem(task, today){
     delBtn.setAttribute("aria-label", "Delete task: " + task.text);
     actions.append(editBtn, delBtn);
 
-    li.append(body, actions);
+    const handle = makeEl("span", "drag-handle");
+    handle.setAttribute("aria-hidden", "true");
+    handle.title = "Drag to reorder";
+
+    li.append(body, handle, actions);
     return li;
 }
 
@@ -256,6 +292,7 @@ function updateStats(){
     progressLabel.textContent = percent + "% complete";
     clearDoneBtn.disabled = done === 0;
     clearAllBtn.disabled = total === 0;
+    reorderHint.hidden = total < 2;
 }
 
 function render(){
@@ -296,23 +333,19 @@ function addTask(){
         alert("That task is already on your list.");
         return;
     }
-    tasks.push({
+    const task = {
         id: newId(),
         text: text,
         done: false,
         due: dueInput.value,
         priority: prioritySelect.value
-    });
+    };
+    tasks.push(task);
     inputBox.value = "";
     dueInput.value = "";
     prioritySelect.value = "medium";
 
-    /* make sure the new task isn't hidden by the current filter or search */
-    if(filter === "completed") setFilter("all");
-    if(searchText && !text.toLowerCase().includes(searchText)){
-        searchText = "";
-        searchInput.value = "";
-    }
+    revealTasks([task]);   /* make sure the new task isn't hidden by the current filter or search */
     editingId = null;
     commit();
 }
@@ -334,9 +367,7 @@ listContainer.addEventListener("click", function(e){
         editingId = task.id;
         render();
     } else if(e.target.closest(".delete-btn")){
-        tasks = tasks.filter(function(t){ return t.id !== task.id; });
-        editingId = null;
-        commit();
+        removeTasks(function(t){ return t.id === task.id; });
     } else {
         task.done = !task.done;
         editingId = null;
@@ -344,12 +375,112 @@ listContainer.addEventListener("click", function(e){
     }
 });
 
-/* Keyboard: focus a task and press Enter or Space to check it off */
+/* Keyboard: focus a task, then Enter or Space checks it off, Alt + Up/Down moves it */
 listContainer.addEventListener("keydown", function(e){
-    if((e.key === "Enter" || e.key === " ") && e.target.matches("li[data-id]")){
+    if(!e.target.matches("li[data-id]")) return;
+    if(e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")){
+        e.preventDefault();
+        const goingDown = e.key === "ArrowDown";
+        const neighbour = goingDown ? e.target.nextElementSibling : e.target.previousElementSibling;
+        if(neighbour && neighbour.dataset.id){
+            const id = e.target.dataset.id;
+            moveTask(id, neighbour.dataset.id, goingDown);
+            focusTask(id);
+        }
+    } else if(e.key === "Enter" || e.key === " "){
         e.preventDefault();
         e.target.click();
     }
+});
+
+/*  Reordering (drag and drop + keyboard)  */
+let draggingId = null;
+
+/* Moves one task next to another in the full list (hidden tasks keep their places) */
+function moveTask(dragId, targetId, after){
+    if(dragId === targetId) return;
+    const from = tasks.findIndex(function(t){ return t.id === dragId; });
+    if(from < 0) return;
+    const task = tasks.splice(from, 1)[0];
+    const to = tasks.findIndex(function(t){ return t.id === targetId; });
+    if(to < 0){
+        tasks.splice(from, 0, task);   /* target vanished, put it back */
+        return;
+    }
+    tasks.splice(after ? to + 1 : to, 0, task);
+    editingId = null;
+    commit();
+    announce("Moved " + task.text + " to position " + (tasks.indexOf(task) + 1) + " of " + tasks.length + ".");
+}
+
+function focusTask(id){
+    const rows = listContainer.querySelectorAll("li[data-id]");
+    for(let i = 0; i < rows.length; i++){
+        if(rows[i].dataset.id === id){
+            rows[i].focus();
+            return;
+        }
+    }
+}
+
+function announce(message){
+    liveRegion.textContent = message;
+}
+
+function clearDropMarks(){
+    listContainer.querySelectorAll(".drop-before, .drop-after").forEach(function(el){
+        el.classList.remove("drop-before", "drop-after");
+    });
+}
+
+/* Is the pointer in the lower half of this row? */
+function isLowerHalf(e, li){
+    const rect = li.getBoundingClientRect();
+    return e.clientY > rect.top + rect.height / 2;
+}
+
+listContainer.addEventListener("dragstart", function(e){
+    const li = e.target.closest && e.target.closest("li[data-id]");
+    if(!li) return;
+    draggingId = li.dataset.id;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", draggingId);   /* Firefox needs some data to start a drag */
+    setTimeout(function(){ li.classList.add("dragging"); }, 0);   /* after the drag image is taken */
+});
+
+listContainer.addEventListener("dragover", function(e){
+    if(draggingId === null) return;   /* ignore files or text dragged in from elsewhere */
+    const li = e.target.closest("li[data-id]");
+    if(!li) return;
+    e.preventDefault();               /* this is what allows a drop here */
+    e.dataTransfer.dropEffect = "move";
+    clearDropMarks();
+    if(li.dataset.id !== draggingId){
+        li.classList.add(isLowerHalf(e, li) ? "drop-after" : "drop-before");
+    }
+});
+
+listContainer.addEventListener("dragleave", function(e){
+    if(!listContainer.contains(e.relatedTarget)) clearDropMarks();
+});
+
+listContainer.addEventListener("drop", function(e){
+    if(draggingId === null) return;
+    const li = e.target.closest("li[data-id]");
+    if(!li) return;
+    e.preventDefault();
+    const id = draggingId;
+    draggingId = null;
+    clearDropMarks();
+    moveTask(id, li.dataset.id, isLowerHalf(e, li));
+});
+
+listContainer.addEventListener("dragend", function(){
+    draggingId = null;
+    clearDropMarks();
+    listContainer.querySelectorAll(".dragging").forEach(function(el){
+        el.classList.remove("dragging");
+    });
 });
 
 /*  Search, filters, clearing  */
@@ -368,17 +499,96 @@ filterButtons.forEach(function(btn){
 });
 
 clearDoneBtn.addEventListener("click", function(){
-    tasks = tasks.filter(function(t){ return !t.done; });
-    editingId = null;
-    commit();
+    removeTasks(function(t){ return t.done; });
 });
 
 clearAllBtn.addEventListener("click", function(){
     if(tasks.length === 0) return;
     if(confirm("Delete all tasks?")){
-        tasks = [];
-        editingId = null;
-        commit();
+        removeTasks(function(){ return true; });
+    }
+});
+
+/*  Deleting and undo  */
+function removeTasks(shouldRemove){
+    const batch = [];
+    tasks.forEach(function(t, i){
+        if(shouldRemove(t)) batch.push({ task: t, index: i });
+    });
+    if(batch.length === 0) return;
+
+    tasks = tasks.filter(function(t){ return !shouldRemove(t); });
+    pendingUndo.push(batch);
+    if(pendingUndo.length > 20) pendingUndo.shift();
+    editingId = null;
+    commit();
+    showUndo();
+}
+
+function shorten(text){
+    return text.length > 28 ? text.slice(0, 28) + "\u2026" : text;
+}
+
+function startUndoTimer(){
+    clearTimeout(undoTimer);
+    undoTimer = setTimeout(hideUndo, UNDO_SECONDS * 1000);
+}
+
+function showUndo(){
+    const batch = pendingUndo[pendingUndo.length - 1];
+    toastMessage.textContent = batch.length === 1
+        ? "Deleted \u201c" + shorten(batch[0].task.text) + "\u201d"
+        : batch.length + " tasks deleted";
+    toast.hidden = false;
+    startUndoTimer();
+}
+
+function hideUndo(){
+    clearTimeout(undoTimer);
+    toast.hidden = true;
+    pendingUndo = [];   /* once the message goes away, the delete is final */
+}
+
+/* Puts back the most recent delete, in the same positions */
+function undoDelete(){
+    if(pendingUndo.length === 0) return;
+    const hadFocus = toast.contains(document.activeElement);
+    const batch = pendingUndo.pop();
+    const restored = [];
+    batch.forEach(function(item){
+        tasks.splice(Math.min(item.index, tasks.length), 0, item.task);
+        restored.push(item.task);
+    });
+    editingId = null;
+    revealTasks(restored);
+    commit();
+
+    if(pendingUndo.length > 0){
+        showUndo();   /* more deletes can still be undone */
+    } else {
+        hideUndo();
+        if(hadFocus){
+            focusTask(restored[0].id);
+        }
+    }
+}
+
+toastUndo.addEventListener("click", undoDelete);
+toastClose.addEventListener("click", hideUndo);
+
+/* Keep the message up while the mouse or keyboard focus is on it */
+toast.addEventListener("mouseenter", function(){ clearTimeout(undoTimer); });
+toast.addEventListener("mouseleave", function(){ if(!toast.hidden) startUndoTimer(); });
+toast.addEventListener("focusin", function(){ clearTimeout(undoTimer); });
+toast.addEventListener("focusout", function(){ if(!toast.hidden) startUndoTimer(); });
+
+/* Ctrl+Z / Cmd+Z undoes a delete (but leaves normal text undo alone inside fields) */
+document.addEventListener("keydown", function(e){
+    if((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z" && pendingUndo.length > 0){
+        const tag = e.target.tagName;
+        if(tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+        e.preventDefault();
+        undoDelete();
     }
 });
 
