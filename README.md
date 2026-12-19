@@ -1,6 +1,6 @@
-# To-Do List
+# Task Manager
 
-A simple, fast to-do list that runs entirely in the browser. It is built with plain HTML, CSS and JavaScript, with no frameworks, no build step and no dependencies. Your tasks are saved in your browser, so they are still there when you come back.
+A simple, fast Task Manager that runs entirely in the browser. It is built with plain HTML, CSS and JavaScript, with no frameworks, no build step and no dependencies. Your tasks are saved in your browser, so they are still there when you come back.
 
 **Live site:** https://shreeraksha-u.github.io/UI.GitHub_deploy/
 
@@ -45,9 +45,6 @@ Deleting a task (or using Clear completed or Clear all) shows a message at the b
 | Keys | What it does |
 | --- | --- |
 | Enter (in the task box) | Add the task |
-| Tab | Move between tasks and buttons |
-| Enter or Space (on a focused task) | Mark it done or not done |
-| Alt + Up / Alt + Down (on a focused task) | Move the task up or down |
 | Enter (while editing) | Save the changes |
 | Esc (while editing) | Cancel the changes |
 | Ctrl / Cmd + Z | Undo the last delete |
