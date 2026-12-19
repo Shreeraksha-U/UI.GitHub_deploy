@@ -1,19 +1,3 @@
-Task Manager app built with HTML, CSS, JavaScript
-
-Features include: • Filter tasks
-
-• Progress Bar to track how many tasks are done
-
-• Set Priority according to importance - Low, Medium, High
-
-• Due Dates for the tasks
-
-• Tasks Status - Active, Completed & All
-
-• Dark/Light Theme
-
-GitHub live deployment at Pages https://shreeraksha-u.github.io/UI.GitHub_deploy
-
 # To-Do List
 
 A simple, fast to-do list that runs entirely in the browser. It is built with plain HTML, CSS and JavaScript, with no frameworks, no build step and no dependencies. Your tasks are saved in your browser, so they are still there when you come back.
